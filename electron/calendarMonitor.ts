@@ -12,6 +12,10 @@ export interface BusyInterval {
   endMs: number;
 }
 
+function isCancelled(event: any): boolean {
+  return String(event?.status ?? '').toUpperCase() === 'CANCELLED';
+}
+
 // Expand `icsText` over [windowStart, windowEnd] (ms, inclusive) into sorted, merged busy
 // intervals. Exported standalone so it's unit-testable without a network fetch.
 // - TRANSP:TRANSPARENT events are treated as free.
@@ -27,12 +31,15 @@ export function computeBusyIntervals(icsText: string, windowStart: number, windo
     const item = parsed[key];
     if (!item || item.type !== 'VEVENT') continue;
     const event = item as VEvent;
+    if (isCancelled(event)) continue;
     if (event.transparency === 'TRANSPARENT') continue;
     if (event.datetype === 'date') continue;
 
     if (event.rrule) {
       for (const inst of ical.expandRecurringEvent(event, { from, to })) {
         if (inst.isFullDay) continue;
+        // `inst.event` is the RECURRENCE-ID override when one applies, else the base event.
+        if (inst.isOverride && (isCancelled(inst.event) || inst.event?.transparency === 'TRANSPARENT')) continue;
         raw.push({ startMs: inst.start.getTime(), endMs: inst.end.getTime() });
       }
     } else if (event.start && event.end) {
@@ -97,6 +104,8 @@ export interface CalendarMonitorDeps {
 export class CalendarMonitor {
   private busy: BusyInterval[] = [];
   private failing = false;
+  private requestSeq = 0;
+  private lastUrl = '';
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private readonly getUrl: () => string;
   private readonly now: () => number;
@@ -121,16 +130,25 @@ export class CalendarMonitor {
 
   async refresh(): Promise<void> {
     const url = this.getUrl();
+    const seq = ++this.requestSeq;
     if (!url) {
       this.busy = [];
+      this.lastUrl = '';
       return;
+    }
+    if (url !== this.lastUrl) {
+      // Different feed: the old calendar's blocks must not survive a failing new fetch.
+      if (this.lastUrl) this.busy = [];
+      this.lastUrl = url;
     }
     try {
       const text = await this.fetchIcs(url);
+      if (seq !== this.requestSeq) return; // superseded by a newer refresh (URL changed/cleared)
       const nowMs = this.now();
       this.busy = computeBusyIntervals(text, nowMs - WINDOW_MS, nowMs + WINDOW_MS);
       this.failing = false;
     } catch (err) {
+      if (seq !== this.requestSeq) return;
       if (!this.failing) {
         this.failing = true;
         this.onFetchError(err);
