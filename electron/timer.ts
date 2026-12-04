@@ -20,6 +20,10 @@ export class TimerEngine {
   // The currently-open `sessions` row (informational; see db.ts table comment). Null whenever
   // nothing is running.
   private openSessionId: number | null = null;
+  // Logical day the in-flight seconds were committed to by the most recent pause(). Every idle
+  // window AttentionMonitor offers to discard ends at a pause, so this is where that window lives
+  // even if the timer has rolled over to a new day since (e.g. banked at 03:55, answered at 09:00).
+  private lastPauseDate: string | null = null;
 
   constructor(opts: { onUpdate: (state: TimerState) => void }) {
     this.onUpdate = opts.onUpdate;
@@ -111,13 +115,19 @@ export class TimerEngine {
     }
   }
 
-  /** Remove idle seconds that were banked to a project (e.g. the user was away, not in a meeting). */
-  discardSeconds(projectId: number, seconds: number) {
-    db.addTimeToProject(this.currentDate, projectId, -seconds / 60, 'timer');
+  getLastPauseDate(): string | null {
+    return this.lastPauseDate;
+  }
+
+  /** Remove idle seconds that were banked to a project (e.g. the user was away, not in a meeting).
+   * `date` is the logical day the window was banked to; it defaults to the day the last pause
+   * committed to (every discarded window ends at a pause), falling back to the current day. */
+  discardSeconds(projectId: number, seconds: number, date: string = this.lastPauseDate ?? this.currentDate) {
+    db.addTimeToProject(date, projectId, -seconds / 60, 'timer');
     // Never trim the currently-open session — after an escalated-idle pause/resume it's a fresh,
     // still-running row that just happens to be newest, not part of the banked window being discarded.
-    db.trimSessionSeconds(this.currentDate, projectId, seconds, this.openSessionId);
-    if (this.activeProjectId === projectId) {
+    db.trimSessionSeconds(date, projectId, seconds, this.openSessionId);
+    if (date === this.currentDate && this.activeProjectId === projectId) {
       this.accumulatedSecondsToday = this.committedSecondsFor(projectId);
       this.emit();
     }
@@ -158,6 +168,8 @@ export class TimerEngine {
 
   pause() {
     if (this.status !== 'running') return;
+    // Capture before flush(): a rollover inside it banks the in-flight seconds to the old day.
+    this.lastPauseDate = this.currentDate;
     this.flush();
     this.status = 'paused';
     this.sessionStartedAt = null;

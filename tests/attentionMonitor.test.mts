@@ -29,6 +29,9 @@ class FakeTimer implements TimerEngineLike {
   getState(): TimerStateLike {
     return { status: this.status, activeProjectId: this.activeProjectId };
   }
+  getLastPauseDate() {
+    return null;
+  }
   pause() {
     this.pauseCalls++;
     if (this.status === 'running') this.status = 'paused';
