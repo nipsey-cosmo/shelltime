@@ -641,7 +641,10 @@ app.whenReady().then(() => {
         broadcast('resume:prompt', payload);
       },
       onResumeResolved: () => broadcast('resume:resolved'),
-      onBreakPrompt: (minutesWorked) => broadcast('break:prompt', minutesWorked),
+      onBreakPrompt: (minutesWorked) => {
+        showOverlayForPrompt(); // the break panel only renders in the overlay
+        broadcast('break:prompt', minutesWorked);
+      },
       onBreakDismissed: () => broadcast('break:dismissed'),
       onMeetingPrompt: (payload) => {
         showOverlayForPrompt();

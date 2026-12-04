@@ -33,7 +33,10 @@ export interface TimerEngineLike {
   getState(): TimerStateLike;
   pause(): void;
   resume(): void;
-  discardSeconds(projectId: number, seconds: number): void;
+  /** Logical day (YYYY-MM-DD) the most recent pause() committed its in-flight seconds to. */
+  getLastPauseDate(): string | null;
+  /** `date` = logical day the seconds were banked to; omitted = the day of the last pause. */
+  discardSeconds(projectId: number, seconds: number, date?: string): void;
 }
 
 export interface AttentionSettingsLike {
@@ -51,6 +54,9 @@ export interface PowerMonitorLike {
 const RESUME_ARM_IDLE_SECONDS = 15; // must have been idle at least this long to arm
 const RESUME_ACTIVE_SECONDS = 3; // input newer than this counts as "back to work"
 const BREAK_PAUSE_RESET_MS = 5 * 60 * 1000; // only reset the break clock after a pause this long
+// Back at the keyboard with the live idle prompt unanswered for this long -> close it as Keep. The
+// grace keeps the prompt clickable: moving the mouse to answer it is itself input.
+const BACK_AT_KEYBOARD_KEEP_MS = 60 * 1000;
 const TICK_MS = 1000;
 
 interface AttentionCallbacks {
@@ -94,16 +100,22 @@ export class AttentionMonitor {
   private idleWindowStart: number | null = null;
   private idlePromptOpenedAt: number | null = null;
   private idleProjectId: number | null = null;
+  // First tick the user was seen back at the keyboard while the live prompt was open.
+  private idleUserBackAt: number | null = null;
 
   // Frozen banked window from an escalated idle prompt or a lock/sleep-while-prompting event.
   // Surfaced to the user only once they return (never while still away — nobody's there to see it).
   private pendingBankedSeconds: number | null = null;
   private pendingBankedProjectId: number | null = null;
+  // Logical day the window was booked to — it may differ from "today" by the time it's answered.
+  private pendingBankedDate: string | null = null;
 
-  // Plain (no banked window) resume trial — a live counter of time since fresh activity was
+  // Plain (no banked window) resume trial — a counter of tracked time since fresh activity was
   // detected, offered for keep/reject. Only relevant when there's nothing banked to ask about.
+  // Only time the timer actually ran counts: closed segments plus the running one (null while paused).
   private resumePromptOpen = false;
-  private resumeTrialStartedAt: number | null = null;
+  private resumeTrialTrackedMs = 0;
+  private resumeTrialSegmentStart: number | null = null;
   private resumeArmed = false;
 
   // Break clock — accrues only while genuinely active (frozen during any prompt or pause).
@@ -149,8 +161,7 @@ export class AttentionMonitor {
   notifyManualStart() {
     this.resetBreakClock();
     this.clearIdlePrompt();
-    this.pendingBankedSeconds = null;
-    this.pendingBankedProjectId = null;
+    this.clearBanked();
     this.resumeArmed = false;
     this.pausedAt = null;
     this.state = 'active';
@@ -158,7 +169,8 @@ export class AttentionMonitor {
 
   notifyManualPause() {
     if (this.state === 'stopped') return;
-    if (this.idlePromptOpen) this.freezeLiveIdlePrompt();
+    if (this.idlePromptOpen) this.freezeLiveIdlePrompt(); // timer.pause() already ran (main.ts)
+    this.suspendResumeTrial();
     this.dismissBreakPrompt();
     if (this.meetingPromptOpen) this.dismissMeetingPrompt();
     this.pausedAt = this.now();
@@ -171,13 +183,16 @@ export class AttentionMonitor {
     this.pausedAt = null;
     this.resumeArmed = false;
     this.state = 'active';
+    if (this.resumePromptOpen) this.resumeTrialSegmentStart = this.now();
     if (this.pendingBankedSeconds !== null) this.showBankedPrompt();
   }
 
   notifySwitch(wasIdle: boolean) {
     this.clearIdlePrompt();
-    this.pendingBankedSeconds = null;
-    this.pendingBankedProjectId = null;
+    this.clearBanked();
+    // Picking a project answers the resume prompt as Keep — otherwise a later Discard would take
+    // the old project's trial seconds off the new one.
+    this.closeResumePrompt();
     if (this.meetingPromptOpen) this.dismissMeetingPrompt();
     if (wasIdle) this.resetBreakClock();
     else this.maybeResetBreakClock();
@@ -187,22 +202,11 @@ export class AttentionMonitor {
   }
 
   notifyStop() {
-    if (this.idlePromptOpen) {
-      this.idlePromptOpen = false;
-      this.cb.onIdleResolved();
-    }
-    if (this.resumePromptOpen) {
-      this.resumePromptOpen = false;
-      this.cb.onResumeResolved();
-    }
+    this.clearIdlePrompt();
+    this.clearBanked();
+    this.closeResumePrompt();
+    this.dismissBreakPrompt();
     if (this.meetingPromptOpen) this.dismissMeetingPrompt();
-    this.idleWindowStart = null;
-    this.idlePromptOpenedAt = null;
-    this.idleProjectId = null;
-    this.pendingBankedSeconds = null;
-    this.pendingBankedProjectId = null;
-    this.pendingBankedDuringMeeting = false;
-    this.resumeTrialStartedAt = null;
     this.resumeArmed = false;
     this.pausedAt = null;
     this.state = 'stopped';
@@ -216,13 +220,11 @@ export class AttentionMonitor {
     const frozen = this.pendingBankedSeconds !== null;
     if (frozen) {
       if (discard && this.pendingBankedProjectId !== null) {
-        this.timer.discardSeconds(this.pendingBankedProjectId, this.pendingBankedSeconds!);
+        this.timer.discardSeconds(this.pendingBankedProjectId, this.pendingBankedSeconds!, this.pendingBankedDate ?? undefined);
       }
       // Keep or discard — either way this never touches run/pause state (rule: discard never
       // force-resumes; we're already 'active' here since the banked prompt only shows post-resume).
-      this.pendingBankedSeconds = null;
-      this.pendingBankedProjectId = null;
-      this.pendingBankedDuringMeeting = false;
+      this.clearBanked();
     } else if (this.idleWindowStart !== null && this.idleProjectId !== null) {
       if (discard) {
         const seconds = (this.now() - this.idleWindowStart) / 1000;
@@ -234,27 +236,25 @@ export class AttentionMonitor {
       }
       this.state = 'active';
     }
-    this.idlePromptOpen = false;
-    this.idleWindowStart = null;
-    this.idlePromptOpenedAt = null;
-    this.idleProjectId = null;
-    this.cb.onIdleResolved();
+    this.clearIdlePrompt();
     this.cb.onStateChange();
   }
 
   resolveResume(discard: boolean) {
     if (!this.resumePromptOpen) return; // already resolved from the other window
     if (discard) {
+      this.suspendResumeTrial();
       const projectId = this.timer.getState().activeProjectId;
-      const seconds = this.resumeTrialStartedAt !== null ? (this.now() - this.resumeTrialStartedAt) / 1000 : 0;
-      this.timer.pause();
-      if (projectId !== null) this.timer.discardSeconds(projectId, seconds);
-      this.pausedAt = this.now();
-      this.state = 'paused_away';
+      // Already paused (lock/sleep or manual pause mid-trial)? Then stay in that paused state.
+      if (this.state === 'active') {
+        this.timer.pause();
+        this.pausedAt = this.now();
+        this.state = 'paused_away';
+      }
+      // No date: the trial ended at the pause above (or the earlier one), which is the engine default.
+      if (projectId !== null) this.timer.discardSeconds(projectId, this.resumeTrialTrackedMs / 1000);
     }
-    this.resumePromptOpen = false;
-    this.resumeTrialStartedAt = null;
-    this.cb.onResumeResolved();
+    this.closeResumePrompt();
     this.cb.onStateChange();
   }
 
@@ -295,6 +295,8 @@ export class AttentionMonitor {
     }
   }
 
+  // Closes whichever idle prompt is showing (live or banked); the banked window itself is cleared
+  // separately by clearBanked().
   private clearIdlePrompt() {
     if (this.idlePromptOpen) {
       this.idlePromptOpen = false;
@@ -303,12 +305,43 @@ export class AttentionMonitor {
     this.idleWindowStart = null;
     this.idlePromptOpenedAt = null;
     this.idleProjectId = null;
+    this.idleUserBackAt = null;
+  }
+
+  private clearBanked() {
+    this.pendingBankedSeconds = null;
+    this.pendingBankedProjectId = null;
+    this.pendingBankedDate = null;
+    this.pendingBankedDuringMeeting = false;
+  }
+
+  // Closes the resume prompt without discarding (Keep).
+  private closeResumePrompt() {
+    if (this.resumePromptOpen) {
+      this.resumePromptOpen = false;
+      this.cb.onResumeResolved();
+    }
+    this.resumeTrialTrackedMs = 0;
+    this.resumeTrialSegmentStart = null;
+  }
+
+  // The timer stopped running mid-trial: bank the running segment so paused time is never discarded.
+  private suspendResumeTrial() {
+    if (this.resumeTrialSegmentStart === null) return;
+    this.resumeTrialTrackedMs += this.now() - this.resumeTrialSegmentStart;
+    this.resumeTrialSegmentStart = null;
   }
 
   private openLiveIdlePrompt(idleSeconds: number) {
     const projectId = this.timer.getState().activeProjectId;
     if (projectId === null) return;
     this.dismissBreakPrompt();
+    // One prompt at a time: a fresh idle stretch supersedes any older unanswered prompt, settled as
+    // Keep (what closing a prompt means). Left open, resolveIdle/resolveResume would answer it for
+    // the wrong window.
+    this.closeResumePrompt();
+    this.clearIdlePrompt(); // the banked prompt, if one is showing
+    this.clearBanked();
     this.idleProjectId = projectId;
     this.idleWindowStart = this.now() - idleSeconds * 1000;
     this.idlePromptOpenedAt = this.now();
@@ -319,19 +352,17 @@ export class AttentionMonitor {
 
   // Escalation: dismiss the live prompt (no one's there to see it), pause, and bank the exact
   // seconds tracked during the ambiguous window — bounds how much can accumulate without deciding
-  // keep/discard until the user is actually back to answer.
+  // keep/discard until the user is actually back to answer. Call after timer.pause(), so the
+  // engine's last-pause date is the day this window was booked to.
   private freezeLiveIdlePrompt() {
     if (this.idleWindowStart === null || this.idleProjectId === null) return;
     const nowMs = this.now();
     const midpoint = (this.idleWindowStart + nowMs) / 2;
     this.pendingBankedSeconds = (nowMs - this.idleWindowStart) / 1000;
     this.pendingBankedProjectId = this.idleProjectId;
+    this.pendingBankedDate = this.timer.getLastPauseDate();
     this.pendingBankedDuringMeeting = this.deps.calendar?.currentBusyBlock(midpoint) != null;
-    this.idlePromptOpen = false;
-    this.idleWindowStart = null;
-    this.idlePromptOpenedAt = null;
-    this.idleProjectId = null;
-    this.cb.onIdleResolved();
+    this.clearIdlePrompt();
   }
 
   private showBankedPrompt() {
@@ -359,8 +390,8 @@ export class AttentionMonitor {
   }
 
   private escalateToAway() {
-    this.freezeLiveIdlePrompt();
     this.timer.pause();
+    this.freezeLiveIdlePrompt();
     this.pausedAt = this.now();
     this.state = 'paused_away';
     this.cb.onStateChange();
@@ -369,6 +400,7 @@ export class AttentionMonitor {
   private handleAway() {
     if (this.state === 'active') {
       this.dismissBreakPrompt();
+      this.suspendResumeTrial();
       this.timer.pause();
       this.pausedAt = this.now();
       this.state = 'paused_away';
@@ -392,9 +424,7 @@ export class AttentionMonitor {
     if (this.pendingBankedSeconds !== null) {
       if (mode === 'auto') {
         // Default to keep, silently — matches "closing the prompt defaults to Keep".
-        this.pendingBankedSeconds = null;
-        this.pendingBankedProjectId = null;
-        this.pendingBankedDuringMeeting = false;
+        this.clearBanked();
       } else {
         this.showBankedPrompt();
       }
@@ -403,7 +433,8 @@ export class AttentionMonitor {
 
     if (mode === 'prompt') {
       this.resumePromptOpen = true;
-      this.resumeTrialStartedAt = this.now();
+      this.resumeTrialTrackedMs = 0;
+      this.resumeTrialSegmentStart = this.now();
       this.cb.onResumePrompt({ projectId });
     }
   }
@@ -433,7 +464,8 @@ export class AttentionMonitor {
           }
         }
       }
-      if (!this.resumePromptOpen) {
+      if (!this.resumePromptOpen && !this.idlePromptOpen) {
+        // idlePromptOpen here = the banked prompt (a live one means state idle_prompt).
         this.continuousWorkSeconds += 1;
         const settings = this.deps.getSettings();
         if (!busy && !settings.grindMode && !this.breakPromptFired && this.continuousWorkSeconds >= settings.breakIntervalMinutes * 60) {
@@ -445,6 +477,25 @@ export class AttentionMonitor {
     }
 
     if (this.state === 'idle_prompt') {
+      // Back at the keyboard without answering: never escalate to "away" while they work. After a
+      // short grace (so the prompt can still be clicked) close it as Keep and carry on tracking.
+      if (this.idleUserBackAt === null && this.deps.powerMonitor.getSystemIdleTime() < RESUME_ACTIVE_SECONDS) {
+        this.idleUserBackAt = this.now();
+      }
+      if (this.idleUserBackAt !== null) {
+        if (this.now() - this.idleUserBackAt >= BACK_AT_KEYBOARD_KEEP_MS) {
+          this.clearIdlePrompt();
+          this.state = 'active';
+          this.cb.onStateChange();
+        }
+        return;
+      }
+      // A meeting counts as work: don't escalate mid-meeting, and restart the escalation countdown
+      // on every busy tick so it runs a full idlePromptMinutes from the meeting's end.
+      if (busy) {
+        this.idlePromptOpenedAt = this.now();
+        return;
+      }
       const idleMinutes = this.deps.getSettings().idlePromptMinutes;
       if (idleMinutes > 0 && this.idlePromptOpenedAt !== null && this.now() - this.idlePromptOpenedAt >= idleMinutes * 60 * 1000) {
         this.escalateToAway();
