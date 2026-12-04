@@ -871,8 +871,9 @@ export function touchSessionEnd(id: number, endedAt: string): void {
 // otherwise be trimmed/deleted first, corrupting the timeline for work that's still in progress.
 export function trimSessionSeconds(date: string, projectId: number, seconds: number, excludeSessionId?: number | null): void {
   let remaining = seconds;
+  // Newest by end time, not id: reallocateSessionSlice inserts high-id rows that carry older times.
   const rows = db
-    .prepare('SELECT id, started_at, ended_at FROM sessions WHERE date = ? AND project_id = ? ORDER BY id DESC')
+    .prepare('SELECT id, started_at, ended_at FROM sessions WHERE date = ? AND project_id = ? ORDER BY ended_at DESC, id DESC')
     .all(date, projectId) as { id: number; started_at: string; ended_at: string }[];
   const del = db.prepare('DELETE FROM sessions WHERE id = ?');
   const shrink = db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ?');
@@ -931,9 +932,20 @@ export function reallocateSessionSlice(sessionId: number, startIso: string, endI
       insert.run(date, fromProjectId, clampedEnd, sessionEnd);
     }
 
-    const mins = (new Date(clampedEnd).getTime() - new Date(clampedStart).getTime()) / 60000;
-    addTimeToProject(date, fromProjectId, -mins, 'manual');
-    addTimeToProject(date, toProjectId, mins, 'manual');
+    // Same project: the rows were split/retagged above, but there's no time to move.
+    if (fromProjectId !== toProjectId) {
+      // Move no more than the old project actually has — its total may have been edited below what
+      // the session shows, and moving the full slice would create time out of nothing.
+      const fromRow = db
+        .prepare('SELECT duration_minutes FROM daily_project_time WHERE date = ? AND project_id = ?')
+        .get(date, fromProjectId) as { duration_minutes: number } | undefined;
+      const sliceMins = (new Date(clampedEnd).getTime() - new Date(clampedStart).getTime()) / 60000;
+      const mins = Math.min(sliceMins, fromRow?.duration_minutes ?? 0);
+      if (mins > 0) {
+        addTimeToProject(date, fromProjectId, -mins, 'manual');
+        addTimeToProject(date, toProjectId, mins, 'manual');
+      }
+    }
     return true;
   });
   return txn();
