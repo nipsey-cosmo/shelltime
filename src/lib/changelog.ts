@@ -7,6 +7,16 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.7.5',
+    highlights: [
+      'Shelltime now updates itself: new versions download in the background and install when you restart or quit.',
+      'The idle prompt no longer pauses the timer once you are back at the keyboard, or while your calendar shows you as busy.',
+      'Discard on the resume prompt removes only the time the timer actually ran, and idle discards come off the correct day.',
+      'Cancelled calendar meetings no longer count as busy, and the day still starts at 04:00 when the clocks change.',
+      'Reassigning part of a running session no longer grows back or adds extra time.',
+    ],
+  },
+  {
     version: '0.7.4',
     highlights: [
       'The auto-resume prompt now has simpler Keep / Discard buttons in both the modal and the overlay.',
