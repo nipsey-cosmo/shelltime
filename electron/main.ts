@@ -435,11 +435,21 @@ function registerIpc() {
   handle('sessions:list', (_e, date: string) => db.listSessionsForDate(date));
   handle('sessions:reallocate', (_e, sessionId: number, startIso: string, endIso: string, toProjectId: number) => {
     const session = db.getSessionById(sessionId);
-    const activeProjectId = timer.getState().activeProjectId;
-    const touchesActiveToday =
-      !!session && session.date === todayStr() && (session.projectId === activeProjectId || toProjectId === activeProjectId);
-    if (touchesActiveToday) timer.flushActive();
-    const applied = db.reallocateSessionSlice(sessionId, startIso, endIso, toProjectId);
+    const { activeProjectId, status } = timer.getState();
+    const isToday = session?.date === todayStr();
+    const touchesActiveToday = isToday && (session?.projectId === activeProjectId || toProjectId === activeProjectId);
+    // The running timer keeps stretching its open session row to "now" on every flush, which would
+    // grow a retagged/shrunk row back over the reassigned slice. If this session could be that row,
+    // close it first (pause flushes and drops the open row) and open a fresh one afterwards.
+    const reopenSession = isToday && status === 'running' && session?.projectId === activeProjectId;
+    if (reopenSession) timer.pause();
+    else if (touchesActiveToday) timer.flushActive();
+    let applied: boolean;
+    try {
+      applied = db.reallocateSessionSlice(sessionId, startIso, endIso, toProjectId);
+    } finally {
+      if (reopenSession) timer.resume();
+    }
     if (touchesActiveToday && activeProjectId !== null) {
       timer.resyncProjectTotal(activeProjectId);
       broadcast('timer:update', timer.getState());
