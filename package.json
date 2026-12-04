@@ -15,7 +15,7 @@
   },
   "build": {
     "appId": "com.mradamtweedie.shelltime",
-    "publish": { "provider": "github", "owner": "profesr-chaos", "repo": "shelltime" },
+    "publish": { "provider": "github", "owner": "nipsey-cosmo", "repo": "shelltime" },
     "productName": "Shelltime",
     "directories": {
       "output": "release"
